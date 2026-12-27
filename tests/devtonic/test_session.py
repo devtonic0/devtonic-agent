@@ -1,8 +1,10 @@
 """The embedded API is a final-text/status boundary, not a transcript stream."""
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 
@@ -82,24 +84,35 @@ def test_chat_in_worker_reuses_history_and_scopes_workspace(tmp_path, local_prov
     ]
 
 
-def test_profile_defaults_and_separate_conversations(tmp_path, local_provider):
+def test_profile_defaults_and_separate_conversations(
+    tmp_path, local_provider, monkeypatch
+):
+    monkeypatch.setenv("HERMES_SESSION_ID", "host-session")
     server, replies = local_provider
     replies[("private question",)] = Text("One")
     replies[("unrelated",)] = Text("Two")
     with (
+        patch("os.putenv", wraps=os.putenv) as putenv,
         Session(project_root=tmp_path) as first,
         Session(project_root=tmp_path) as second,
     ):
         assert first.ask("private question") == "One"
         assert second.ask("unrelated") == "Two"
+    assert os.environ["HERMES_SESSION_ID"] == "host-session"
+    # Even a write followed by a restore would expose the id to other threads.
+    assert not any(
+        os.fsdecode(call.args[0]) == "HERMES_SESSION_ID"
+        for call in putenv.call_args_list
+    )
     request = server.aux_requests()[-1]
     assert request["model"] == "fake-model"
     assert "private question" not in str(request["messages"])
 
 
 def test_stop_interrupts_a_real_waiting_request_and_next_turn_works(
-    tmp_path, local_provider
+    tmp_path, local_provider, monkeypatch
 ):
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     server, replies = local_provider
     replies[("remember",)] = Text("Before")
     replies[("remember", "Before", "discard")] = Hang(seconds=20)
@@ -108,10 +121,12 @@ def test_stop_interrupts_a_real_waiting_request_and_next_turn_works(
         assert worker.submit(session.ask, "remember").result(timeout=30) == "Before"
         waiting = worker.submit(session.ask, "discard")
         server.wait_for_requests(2, kind="aux")
+        in_flight_id = os.environ.get("HERMES_SESSION_ID")
         assert session.cancel()
         with pytest.raises(SessionCancelled):
             waiting.result(timeout=10)
         assert worker.submit(session.ask, "resume").result(timeout=30) == "After"
+    assert in_flight_id is None and "HERMES_SESSION_ID" not in os.environ
     last = server.aux_requests()[-1]["messages"]
     assert [row["content"] for row in last if row["role"] == "user"] == [
         "remember",
@@ -134,6 +149,14 @@ def test_stop_interrupts_a_real_waiting_request_and_next_turn_works(
             "provider": "custom",
             "request_overrides": {"extra_body": {"plugins": [{"id": "web"}]}},
         },
+        {
+            "provider": "openrouter",
+            "request_overrides": {"model": "vendor/model:ONLINE"},
+        },
+        {
+            "provider": "custom",
+            "request_overrides": {"extra_body": {"model": "vendor/model:online:floor"}},
+        },
     ],
 )
 def test_unsafe_routes_are_refused_before_agent_construction(
@@ -150,6 +173,34 @@ def test_unsafe_routes_are_refused_before_agent_construction(
     ):
         session.ask("never sent")
     assert not built
+
+
+@pytest.mark.parametrize("source", ["explicit", "profile", "runtime", "provider"])
+def test_online_search_is_rejected_after_model_resolution(
+    tmp_path, monkeypatch, source
+):
+    online = "vendor/model:online"
+    config = {
+        "provider": "openrouter",
+        "default": online if source == "profile" else "",
+    }
+    runtime = {"provider": "openrouter", "model": online if source == "runtime" else ""}
+    monkeypatch.setattr("hermes_cli.runtime_provider._get_model_config", lambda: config)
+    monkeypatch.setattr(
+        "hermes_cli.runtime_provider.resolve_runtime_provider", lambda **kwargs: runtime
+    )
+    monkeypatch.setattr(
+        "hermes_cli.models.get_default_model_for_provider",
+        lambda provider: online if source == "provider" else "ordinary-model",
+    )
+    monkeypatch.setattr(
+        "run_agent.AIAgent", lambda **kwargs: pytest.fail("unsafe model reached agent")
+    )
+    with (
+        Session(tmp_path, model=online if source == "explicit" else None) as session,
+        pytest.raises(SessionError, match="tools|search"),
+    ):
+        session.ask("never sent")
 
 
 class FakeAgent:
@@ -211,6 +262,40 @@ def fake(monkeypatch):
 def test_only_visible_text_crosses_the_boundary(tmp_path, fake):
     with Session(tmp_path) as session:
         assert session.ask("markup").strip() == "Visible"
+
+
+def test_terminal_callback_keeps_turn_busy_but_cannot_cancel_it(tmp_path, fake):
+    entered, release = Event(), Event()
+    observations = []
+
+    def on_status(status):
+        if status != "completed" or observations:
+            return
+        observations.append(session.cancel())
+        try:
+            session.ask("reentrant")
+        except SessionBusy:
+            observations.append("busy")
+        entered.set()
+        release.wait(10)
+
+    with (
+        Session(tmp_path, on_status=on_status) as session,
+        ThreadPoolExecutor(1) as worker,
+    ):
+        pending = worker.submit(session.ask, "first")
+        try:
+            assert entered.wait(10)
+            assert observations == [False, "busy"]
+            assert not session.cancel()
+            with pytest.raises(SessionBusy):
+                session.ask("overlap")
+            with pytest.raises(SessionBusy):
+                session.close()
+        finally:
+            release.set()
+        assert pending.result(timeout=10) == "Reply"
+        assert session.ask("after") == "Reply"
 
 
 def test_stop_from_gui_rejects_overlap_and_drops_late_reply(tmp_path, fake):

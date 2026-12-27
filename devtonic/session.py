@@ -86,6 +86,12 @@ def _create_agent(route: _Route) -> AIAgent:
     model = model or runtime.get("model") or get_default_model_for_provider(provider)
     if not model:
         raise _SetupError("Select a model for this provider.")
+    # OpenRouter's :online variant enables search even without a tools array.
+    # A compatible endpoint can also replace the wire model via request overrides.
+    extra_body = overrides.get("extra_body") or {}
+    for candidate in (model, overrides.get("model"), extra_body.get("model")):
+        if candidate and "online" in candidate.strip().lower().split(":")[1:]:
+            raise _SetupError("Choose a model without search tools enabled.")
     # init_agent attaches the session flags and tool set dynamically.
     agent: Any = AIAgent(
         model=model,
@@ -157,16 +163,22 @@ class Session:
         *,
         on_status: Callable[[Status], None] | None = None,
     ) -> None:
+        from agent.delegation_context import delegated_child_context
+
         root = Path(project_root).expanduser().resolve()
         if not str(project_root).strip() or not root.is_dir():
             raise ValueError("Choose an existing project directory.")
         self._route = _Route(root, (model or "").strip(), (provider or "").strip())
         self._on_status = on_status
-        self._context = copy_context()
+        # Capture the runtime's context-only session-id policy. Construction and
+        # later ID rebinds must never publish into the host's os.environ.
+        with delegated_child_context(session_id=""):
+            self._context = copy_context()
         self._agent: AIAgent | None = None
         self._history: list[dict[str, Any]] = []
         self._lock = Lock()
-        self._busy = self._cancelled = self._closed = False
+        self._closed = False
+        self._turn_status: Status | None = None
         self._interrupt: Callable[[], None] | None = None
 
     def _notify(self, status: Status) -> None:
@@ -189,7 +201,7 @@ class Session:
             self._agent.clear_interrupt(hard_cancel=True)
         history = deepcopy(self._history)
         with self._lock:
-            if self._cancelled:
+            if self._turn_status == "cancelled":
                 return _Outcome("cancelled")
             self._interrupt = self._agent.hard_interrupt
         result = self._agent.run_conversation(
@@ -204,10 +216,17 @@ class Session:
         with self._lock:
             if self._closed:
                 raise SessionError("This session is closed.")
-            if self._busy:
+            if self._turn_status is not None:
                 raise SessionBusy("A turn is already running.")
-            self._busy, self._cancelled = True, False
+            self._turn_status = "running"
+        try:
+            return self._run_and_report(text)
+        finally:
+            with self._lock:
+                self._interrupt = None
+                self._turn_status = None
 
+    def _run_and_report(self, text: str) -> str:
         outcome = _Outcome("error")
         failure = "Chat failed. Check the provider, model and connection."
         try:
@@ -222,15 +241,13 @@ class Session:
                 failure = (
                     "Could not start chat. Check the provider, model and credentials."
                 )
-        finally:
-            with self._lock:
-                self._interrupt = None
-                self._busy = False
-                if self._cancelled:
-                    outcome = _Outcome("cancelled")
-                elif outcome.messages is not None:
-                    self._history = outcome.messages
-
+        with self._lock:
+            if self._turn_status == "cancelled":
+                outcome = _Outcome("cancelled")
+            elif outcome.messages is not None:
+                self._history = outcome.messages
+            # The outcome is final, but ask/close must wait for callback delivery.
+            self._turn_status = outcome.status
         self._notify(outcome.status)
         if outcome.status == "cancelled":
             raise SessionCancelled("Turn cancelled.")
@@ -239,11 +256,11 @@ class Session:
         return outcome.text
 
     def cancel(self) -> bool:
-        """Request a cooperative stop. Return False when idle or already stopping."""
+        """Request a cooperative stop only while a turn is still running."""
         with self._lock:
-            if not self._busy or self._cancelled:
+            if self._turn_status != "running":
                 return False
-            self._cancelled = True
+            self._turn_status = "cancelled"
             if self._interrupt is not None:
                 # Serialize Stop with the history commit so it cannot hit the next turn.
                 # Even if the transport cannot interrupt, discard its eventual answer.
@@ -254,7 +271,7 @@ class Session:
     def close(self) -> None:
         """Release the agent once idle. May be called repeatedly."""
         with self._lock:
-            if self._busy:
+            if self._turn_status is not None:
                 raise SessionBusy("Wait for the turn to finish before closing.")
             self._closed = True
             self._history = []
