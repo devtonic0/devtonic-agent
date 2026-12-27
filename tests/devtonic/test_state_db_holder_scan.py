@@ -13,9 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import hermes_state_holders
-
-pytestmark = pytest.mark.platforms("macos")  # the psutil branch; Linux scans /proc
+from persistence.sqlite._state import holders
+from tests import conftest
 
 
 class _Proc:
@@ -24,28 +23,39 @@ class _Proc:
 
 
 @pytest.fixture
-def real_root():
-    from tests.conftest import _REAL_HERMES_ROOT_CANDIDATES
+def protected_home(tmp_path, monkeypatch):
+    home = tmp_path / "protected"
+    home.mkdir()
+    (home / "state.db").touch()
+    monkeypatch.setattr(
+        conftest, "_REAL_HERMES_ROOT_CANDIDATES", [*conftest._REAL_HERMES_ROOT_CANDIDATES, home]
+    )
+    return home
 
-    return min(_REAL_HERMES_ROOT_CANDIDATES)
 
-
-def test_scan_completes_when_a_live_process_holds_files_under_the_real_home(monkeypatch, tmp_path, real_root):
+@pytest.mark.platforms("macos")  # the psutil branch; Linux scans /proc
+def test_scan_completes_when_a_live_process_holds_files_under_the_real_home(
+    monkeypatch, tmp_path, protected_home
+):
     db_path = tmp_path / "state.db"
     db_path.write_bytes(b"")
     held = str(db_path.resolve()) + "-wal"
     processes = [
-        _Proc(1001, [f"{real_root}/logs/gateway.log", f"{real_root}/state.db"]),
+        _Proc(1001, [f"{protected_home}/logs/gateway.log", f"{protected_home}/state.db"]),
         _Proc(1002, [held]),
     ]
-    monkeypatch.setattr(hermes_state_holders.psutil, "process_iter", lambda attrs: iter(processes))
+    monkeypatch.setattr(holders.psutil, "process_iter", lambda attrs: iter(processes))
 
-    assert hermes_state_holders.foreign_state_db_holders(db_path) == [(1002, held)]
+    assert holders.foreign_state_db_holders(db_path) == [(1002, held)]
 
 
-def test_guard_still_refuses_real_home_reads_after_a_scan(monkeypatch, tmp_path, real_root):
-    monkeypatch.setattr(hermes_state_holders.psutil, "process_iter", lambda attrs: iter(()))
-    hermes_state_holders.foreign_state_db_holders(tmp_path / "state.db")
+@pytest.mark.platforms("any")  # exercise each host's native scanner
+def test_guard_still_refuses_real_home_reads_after_a_scan(tmp_path, protected_home):
+    db_path = tmp_path / "state.db"
+    db_path.touch()
+    assert holders.foreign_state_db_holders(db_path) == []
 
-    with pytest.raises(AssertionError, match="TEST BUG"):
-        open(f"{real_root}/config.yaml")
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        (protected_home / "state.db").stat()
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        open(protected_home / "state.db", "rb")
