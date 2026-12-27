@@ -27,6 +27,7 @@ The autonomous improvement loop works these items top-down. When an item lands, 
 - [ ] Identify and document every file path, env var, and CLI flag that Devtonic currently relies on (`hermes --cli -z`, `--continue`, `~/.hermes/logs/agent.log`, `cron/jobs.json`, `processes.json`), and add regression tests pinning them
 
 ## Phase 1: Embeddable API
+- [x] [Native Python chat session](./docs/devtonic/session.md) for Devtonic Suite: project and model selection, in-memory turns, final text, status and Stop without a CLI subprocess
 - [ ] `devtonic/` package: stable Python API `run_turn(session, message) -> async iterator[Event]` wrapping the agent loop
 - [ ] Event schema (`docs/devtonic/events.md`): `turn.start`, `thinking`, `tool.call`, `tool.result`, `message.delta`, `turn.end`, `error`
 - [ ] `hermes serve --devtonic` local server: HTTP + WebSocket, token-auth, 127.0.0.1 only

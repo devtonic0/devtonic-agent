@@ -4,7 +4,7 @@
 
 ## Why a fork
 
-Devtonic currently drives Hermes by spawning `hermes --cli -z …` per turn and tailing log files. That works, but it's fragile. The goal of this fork is an agent that:
+The original integration spawned `hermes --cli -z …` per turn and tailed log files. Python hosts such as Devtonic Suite can now use the [in-process chat session](./docs/devtonic/session.md) instead. The goal of this fork is an agent that:
 
 1. **Installs cleanly next to Devtonic.** It needs one predictable install location and a version handshake, so Devtonic can detect, install, and upgrade it.
 2. **Exposes a structured, embeddable API.** Streaming turns, tool events, sessions, and cron over a local HTTP/WS server or stdio JSON-RPC, so a host app never has to scrape logs.
