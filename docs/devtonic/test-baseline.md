@@ -92,6 +92,11 @@ Run `scripts/run_tests.sh tests/devtonic/test_state_db_holder_scan.py tests/herm
 to check that a holder scan completes and subsequent metadata and file reads
 under a protected home are still refused.
 
+On pull requests the job also lints changed Python files and runs changed
+Python files under `tests/` through `scripts/run_tests.sh`. The checkout needs
+two commits of depth so Git can compare the test merge with its first parent
+(the tested base). A failed diff must fail the step, not report an empty list.
+
 ## Opt-in targets
 
 | Target | How to run | macOS result |
