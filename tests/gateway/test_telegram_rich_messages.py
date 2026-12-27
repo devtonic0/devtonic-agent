@@ -174,12 +174,29 @@ def test_rich_payload_is_linear_in_unclosed_backtick_runs():
     assert time.perf_counter() - started < 1.0
     assert payload["markdown"].startswith("\\#89")
 
+    # Same-line ticks don't close a block. A later table must still keep its bare newlines.
+    table = "left | right\n--- | ---\na | b"
+    opening = "intro ```one``` and ```two```"
+    assert adapter._rich_message_payload(f"{opening}\n{table}")["markdown"] == f"{opening}  \n{table}"
+    assert adapter._rich_message_payload(f"```{table}")["markdown"] == f"```{table}"
+
     # Fence-like lines that never close, and backtick runs split by paragraphs.
     unit = "```py\ntext ``` trailing\n#89\n> ```\n`open\n\n"
     content = (unit * (adapter.RICH_MESSAGE_MAX_CHARS // len(unit)))[: adapter.RICH_MESSAGE_MAX_CHARS]
     started = time.perf_counter()
     adapter._rich_message_payload(content)
     assert time.perf_counter() - started < 1.0
+
+
+def test_rich_payload_is_linear_in_false_table_delimiters():
+    # A pipe in prose followed by an indented line is not a table delimiter.
+    adapter = _make_adapter()
+    header = "a | b\n"
+    content = header + "text".rjust(adapter.RICH_MESSAGE_MAX_CHARS - len(header))
+    started = time.perf_counter()
+    payload = adapter._rich_message_payload(content)
+    assert time.perf_counter() - started < 2.0
+    assert payload["markdown"] == content.replace("\n", "  \n")
 
 
 @pytest.mark.asyncio
