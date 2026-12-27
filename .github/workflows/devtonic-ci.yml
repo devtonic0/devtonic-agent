@@ -9,6 +9,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          # On pull_request, HEAD is the test merge and its first parent is the tested base.
+          fetch-depth: 2
       - uses: astral-sh/setup-uv@v6
       - name: Install
         run: uv sync --frozen --group dev --group test
@@ -25,12 +28,14 @@ jobs:
           if-no-files-found: ignore
       - name: Lint changed Python files
         if: github.event_name == 'pull_request'
+        shell: bash
         run: |
-          git fetch --no-tags --depth=1 origin ${{ github.base_ref }}
-          files=$(git diff --name-only --diff-filter=ACMR origin/${{ github.base_ref }}...HEAD -- '*.py' || true)
-          if [ -n "$files" ]; then uvx ruff check $files; else echo "no python changes"; fi
+          git diff --name-only -z --diff-filter=ACMR HEAD^1 HEAD -- '*.py' |
+            xargs -0 -r uvx ruff check --
       - name: Tests for changed areas
         if: github.event_name == 'pull_request'
+        shell: bash
         run: |
-          files=$(git diff --name-only --diff-filter=ACMR origin/${{ github.base_ref }}...HEAD | grep '^tests/.*\.py$' || true)
-          if [ -n "$files" ]; then uv run python -m pytest -q -p no:cacheprovider $files; else echo "no test changes"; fi
+          export HERMES_PYTHON="$PWD/.venv/bin/python"
+          git diff --name-only -z --diff-filter=ACMR HEAD^1 HEAD -- 'tests/*.py' |
+            xargs -0 -r scripts/run_tests.sh --require-paths --file-retries 0 -q -p no:cacheprovider
