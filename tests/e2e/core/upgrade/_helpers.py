@@ -5,7 +5,7 @@ Every Hermes process these suites spawn runs:
 * with a HOME/HERMES_HOME under the test's tmp dir and an environment built from an
   allowlist (no inherited ``*_API_KEY`` / ``HERMES_*``), so only the fake provider is
   configured;
-* inside a ``bwrap`` sandbox when bubblewrap is usable: its own PID namespace (the
+* inside a required ``bwrap`` sandbox: its own PID namespace (the
   updater's process-table scans cannot see, let alone signal, any real gateway on the
   host), a tmpfs over ``/run/user/<uid>`` (no user systemd bus), the real
   ``~/.hermes`` bind-mounted read-only, and ``--die-with-parent`` so killing the
@@ -73,17 +73,12 @@ BWRAP_OK = _bwrap_usable()
 
 
 def sandbox_required_reason() -> str | None:
-    """Why a test that runs the real updater must skip here, or None when it is safe.
-
-    Without a PID-namespace sandbox the updater's all-profile gateway scan could reach a
-    real gateway on a developer box; CI runners have none, so plain processes are fine
-    there.
-    """
+    """Skip locally without PID isolation; fail Linux CI if a worker lost it after preflight."""
     if BWRAP_OK:
         return None
-    if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
-        return None
-    return "bubblewrap sandbox unavailable and not on CI; refusing to run the real updater next to a live install"
+    if sys.platform == "linux" and (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")):
+        raise RuntimeError("Upgrade CI worker requires working bubblewrap PID isolation")
+    return "bubblewrap sandbox unavailable; refusing to run the real updater without PID isolation"
 
 
 def write_shims(bin_dir: Path) -> Path:
@@ -162,16 +157,14 @@ def isolated_env(
 
 def sandbox_argv(argv: Sequence[str], *, writable: Iterable[Path], unshare_net: bool = False,
                  ro_binds: Iterable[tuple[Path, Path]] = ()) -> list[str]:
-    """Wrap ``argv`` in the bwrap sandbox (no-op when bubblewrap is unusable).
+    """Wrap ``argv`` in the bwrap sandbox; never fall back to an unisolated command.
 
     Opt-in: ``unshare_net`` gives the sandbox its own network namespace (loopback only; the
     hostile-network suites bridge their fakes in); ``ro_binds`` are ``(host_path, sandbox_path)``
     read-only overlays (e.g. a CA bundle over the distro trust store).
     """
     if not BWRAP_OK:
-        if unshare_net:
-            raise RuntimeError("unshare_net requires the bwrap sandbox")
-        return list(argv)
+        raise RuntimeError("Upgrade commands require working bubblewrap PID isolation")
     # The child's allowlisted PATH may omit the Nix-provided bwrap (notably a login shell
     # with a clean distro PATH); resolve it in the parent before wrapping the command.
     cmd = [shutil.which("bwrap") or "bwrap", "--dev-bind", "/", "/"]

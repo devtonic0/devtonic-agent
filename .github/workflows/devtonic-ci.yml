@@ -3,8 +3,10 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions:
+  contents: read
 jobs:
-  test:
+  baseline:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -12,13 +14,14 @@ jobs:
         with:
           # On pull_request, HEAD is the test merge and its first parent is the tested base.
           fetch-depth: 2
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - name: Install
         run: uv sync --frozen --group dev --group test
       - name: Import smoke
-        run: uv run python -c "import run_agent, cli, model_tools, toolsets; print('ok')"
+        run: uv run --frozen python -c "import run_agent, cli, model_tools, toolsets, devtonic.session; print('ok')"
       - name: Baseline (default targets, one process per file)
-        run: uv run python scripts/devtonic/baseline.py --json baseline-linux.json --markdown "$GITHUB_STEP_SUMMARY"
+        run: uv run --frozen python scripts/devtonic/baseline.py --json baseline-linux.json --markdown "$GITHUB_STEP_SUMMARY"
       - name: Upload baseline results
         if: always()
         uses: actions/upload-artifact@v4
@@ -31,11 +34,89 @@ jobs:
         shell: bash
         run: |
           git diff --name-only -z --diff-filter=ACMR HEAD^1 HEAD -- '*.py' |
-            xargs -0 -r uvx ruff check --
-      - name: Tests for changed areas
-        if: github.event_name == 'pull_request'
-        shell: bash
+            xargs -0 -r .venv/bin/ruff check --
+
+  plan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.paths.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: paths
         run: |
-          export HERMES_PYTHON="$PWD/.venv/bin/python"
-          git diff --name-only -z --diff-filter=ACMR HEAD^1 HEAD -- 'tests/*.py' |
-            xargs -0 -r scripts/run_tests.sh --require-paths --file-retries 0 -q -p no:cacheprovider
+          matrix=$(python3 -I scripts/devtonic/changed_tests.py)
+          printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  changed:
+    needs: plan
+    # 26.04 ships the bubblewrap AppArmor profile. Keep the host's user namespace policy intact.
+    runs-on: ${{ matrix.lane == 'upgrade' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ matrix.lane != 'upgrade' && 2 || 0 }}
+          persist-credentials: false
+      - name: Include the upstream release missing from the fork's tag history
+        if: matrix.lane == 'upgrade'
+        run: |
+          git fetch --no-tags --no-recurse-submodules https://github.com/NousResearch/hermes-agent.git refs/tags/v1.1.1:refs/tags/v1.1.1
+          test "$(git rev-parse 'refs/tags/v1.1.1^{commit}')" = 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
+          git merge-base --is-ancestor refs/tags/v1.1.1 HEAD
+      - name: Prepare locked test Python, Node and pnpm outside the checkout
+        if: matrix.lane != 'empty'
+        uses: ./.github/actions/setup-pm
+        with:
+          toolchain: all
+          test-environment: 'true'
+          # Match upstream: unit tests use gateway doubles; platform E2E exercises real SDKs.
+          extras: >-
+            ${{ matrix.lane == 'e2e' &&
+            '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "messaging"]' ||
+            '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]' }}
+      - name: Install native test utilities
+        if: matrix.lane != 'empty'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ripgrep tmux bubblewrap
+      - name: Require PID isolation before starting real upgrade processes
+        if: matrix.lane == 'upgrade'
+        run: |
+          "$HERMES_PYTHON" -B -c 'from tests.e2e.core.upgrade._helpers import BWRAP_OK; raise SystemExit(0 if BWRAP_OK else "Upgrade tests require a runner with working bubblewrap PID namespaces")'
+      - name: Build the terminal UI for end-to-end tests
+        if: matrix.lane == 'e2e'
+        run: |
+          pnpm install --frozen-lockfile --filter "{./ui-tui}..." --ignore-scripts
+          pnpm --dir ui-tui run build
+      - name: Tests for changed areas
+        env:
+          LANE: ${{ matrix.lane }}
+          SLICE: ${{ matrix.slice }}
+          HERMES_TEST_WORKERS: ${{ matrix.lane == 'unit' && '4' || matrix.lane == 'docker' && '1' || '2' }}
+          HERMES_TEST_FILE_TIMEOUT: ${{ matrix.lane == 'unit' && '600' || '3000' }}
+        run: '"${HERMES_PYTHON:-python3}" -I scripts/devtonic/changed_tests.py --run "$LANE" "$SLICE"'
+
+  # Keep the protected check stable and fail closed on missing or cancelled jobs.
+  test:
+    needs: [baseline, plan, changed]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the baseline, lint and every PR test slice
+        env:
+          BASELINE: ${{ needs.baseline.result }}
+          PLAN: ${{ needs.plan.result }}
+          CHANGED: ${{ needs.changed.result }}
+        run: |
+          test "$BASELINE" = success
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$PLAN" = success
+            test "$CHANGED" = success
+          fi

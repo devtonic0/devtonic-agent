@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from itertools import zip_longest
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -43,6 +45,10 @@ from persistence_assembly import Persistence, store_location
 _HOSTED_ROOM_IDLE_FALLBACK_SECONDS = 5.0
 _HOSTED_ROOM_ACTIVE_POLL_SECONDS = 0.25
 _HOSTED_ROOM_TERMINAL_GRACE_SECONDS = 30.0
+# An unchanged idle room is still prepared this often: retention pruning runs on the clock, not on a change.
+_IDLE_ROOM_RECHECK_SECONDS = 300.0
+# What a preparation acts on: the room's log position, roster revision and unfinished attempts, and its authority.
+_RoomSignal = tuple[driver.RoomChangeRows | None, HostedRoomBinding]
 
 _TERMINAL_STATUSES = ("deferred", "settled", "failed", "cancelled")
 _LIVE_STATUSES = ("queued", "running", "stopping")
@@ -84,7 +90,7 @@ def attempt_action(kind: str, task: Mapping[str, Any]) -> dict[str, Any]:
             "execution_generation": task["execution_generation"]}
 
 
-def _member_activity(task: Mapping[str, Any]) -> dict[str, Any]:
+def _member_activity(task: Mapping[str, Any], owner: str) -> dict[str, Any]:
     identity = task["identity"]
     # The thread and round let a client scope outcomes and the round strip to the discussion that owns the task.
     row = {"member_id": task_member_id(task), "status": str(task["status"]), "thread_id": identity.thread_id}
@@ -92,7 +98,8 @@ def _member_activity(task: Mapping[str, Any]) -> dict[str, Any]:
         row["round_index"] = round_index
     if task.get("started_at") is not None:
         row["started_at"] = task["started_at"]
-    return {**row, **task_progress(identity.room_id, identity.task_id, int(task["execution_generation"]))}
+    return {**row, **task_progress(identity.room_id, identity.task_id, int(task["execution_generation"]),
+                                   owner=owner)}
 
 
 def _discussion_limits(root: Path) -> discussion.DiscussionLimits:
@@ -190,6 +197,8 @@ class HostedRoomService:
         # The room file the in-process route resolves event-bound files from; None for a store with no file.
         self.db_path = store_location(store.scope) if placement == "profile" else hosted_rooms.default_db_path(home)
         self._root = home if self.db_path is None else self.db_path.parent
+        # Which store's tasks this service's member progress belongs to (``hosted_room_member_activity``).
+        self.progress_owner = str(self.db_path) if self.db_path is not None else f"store:{id(self)}"
         self.discussion_limits = _discussion_limits(self.root)
         hosted_rooms.prune_disbanded_rooms(self.store, placement=self.placement)
         self._policy_lock = threading.RLock()
@@ -224,6 +233,10 @@ class HostedRoomService:
         self.peer_route_lock = threading.Lock()
         self._disbanding_rooms: set[str] = set()
         self._prepare_stalls = prepare_stall.PrepareStallTracker()
+        # Rooms whose last preparation had nothing to do and changed nothing: the state it read and when that
+        # expires. While it still reads the same, the worker leaves the room alone (``due_rooms``, #175524).
+        self._idle_rooms: dict[str, tuple[_RoomSignal, float]] = {}
+        self._due_lead, self._due_turns = 0, [0, 0]  # whose turn it is to lead a pass, and each kind's rotation
         self._router_calls = router_call.RouterCalls(self.store, self.placement)
         try:
             self._load_stored_links()
@@ -242,10 +255,11 @@ class HostedRoomService:
             store=self.store, placement=self.placement, rooms=self.bindings, rpc=self.rpc,
             transport_resolver=self._resolve_member_transport, turn_lock=self._turn_lock,
             prepare_room=self._prepare_tracked, publish_terminal=self.publish_terminal,
-            pending_action=self._set_pending_action, task_progress=record_task_progress,
-            retire_task_progress=forget_task_progress,
+            pending_action=self._set_pending_action,
+            task_progress=functools.partial(record_task_progress, owner=self.progress_owner),
+            retire_task_progress=functools.partial(forget_task_progress, owner=self.progress_owner),
             remote_member=self._member_is_peer, confirm_deferred_stop=self._stop_deferred_peer,
-            maintain=self.retry_owed_revokes,
+            maintain=self._maintain, due_rooms=self.due_rooms,
             poll_interval_seconds=_HOSTED_ROOM_IDLE_FALLBACK_SECONDS,
             active_poll_interval_seconds=_HOSTED_ROOM_ACTIVE_POLL_SECONDS,
             turn_timeout_seconds=_hosted_room_turn_timeout_seconds())
@@ -253,7 +267,8 @@ class HostedRoomService:
             _live_services.add(self)
 
     def _make_rpc(self, server):
-        return HostedRoomServerRPC(server, db_path=self.db_path, root=self._root, placement=self.placement)
+        return HostedRoomServerRPC(server, db_path=self.db_path, root=self._root, placement=self.placement,
+                                   progress_owner=self.progress_owner)
 
     def _load_stored_links(self) -> None:
         """Rehydrate persisted peer routes; collect per-link errors into one string."""
@@ -320,7 +335,7 @@ class HostedRoomService:
         return gateway_id, epoch
 
     def _turn_lock(self, profile: str) -> contextlib.AbstractContextManager[Path]:
-        from tools.bot_relay import acquire_turn_lock
+        from bots.relay import acquire_turn_lock
         return acquire_turn_lock(self.root, profile)
 
     def start(self) -> None:
@@ -486,6 +501,12 @@ class HostedRoomService:
                 room.get("authority_gateway_id")) != hosted_rooms.local_authority_gateway_id():
             return None
         return room
+
+    def _maintain(self) -> bool:
+        """The runtime's per-cycle maintenance: True while revokes may still be owed, so their retries
+        keep the base poll cadence on a profile whose last room just went."""
+        self.retry_owed_revokes()
+        return self._may_owe_revokes
 
     def retry_owed_revokes(self) -> int:
         """Pay one due owed grant revoke per worker cycle, with backoff timed from when the attempt
@@ -722,12 +743,10 @@ class HostedRoomService:
     def _publish_terminal_tasks(self, room: Mapping[str, Any]) -> bool:
         changed, room_id, local_profiles = False, str(room["room_id"]), self.room_profiles(room)
         cursor = int(room["latest_seq"])
-        for task in self._list_tasks(room_id, _TERMINAL_STATUSES):
+        pending = driver.unpublished_tasks(self.store, placement=self.placement, room_id=room_id)
+        # Preserve the previous status priority and admission order within each status.
+        for task in sorted(pending, key=lambda task: _TERMINAL_STATUSES.index(task["status"])):
             status, execution_generation = task["status"], int(task["execution_generation"])
-            if self.policy_checkpoint.publication_exists(
-                room_id=room_id, task_id=task["identity"].task_id, status=status,
-                execution_generation=execution_generation):
-                continue
             task_events = self.policy_checkpoint.events_for_task(
                 room_id=room_id, source_event_seq=int(task["payload"]["source_event_seq"]),
                 input_context=task["payload"].get("input_context"), task_id=task["identity"].task_id)
@@ -748,7 +767,20 @@ class HostedRoomService:
                     expected_latest_seq=cursor)
                 cursor = max(cursor, int(appended["seq"]))
             changed = True
+            if publication.record is not None:
+                cursor = self._append_tool_record(room_id, publication.record, cursor)
         return changed
+
+    def _append_tool_record(self, room_id: str, record: discussion.EventPlan, cursor: int) -> int:
+        """Append a settled reply's optional tool record after its settlement. The reply and settlement
+        already took exactly main's capacity; a record the room has no space for (or any other refusal)
+        is left out, never an error of the turn."""
+        try:
+            appended = hosted_rooms.append_event(self.store, placement=self.placement, **record.append_kwargs(room_id))
+        except Exception:
+            logger.debug("room %s: tool record %s not appended", room_id, record.event_id, exc_info=True)
+            return cursor
+        return max(cursor, int(appended["seq"]))
 
     def _append_room_status(
         self, room: Mapping[str, Any], decision: discussion.DiscussionDecision) -> None:
@@ -767,15 +799,58 @@ class HostedRoomService:
                 "discussion_event_id": decision.discussion_event_id},
             authority_gateway_id=gateway_id, authority_epoch=epoch)
 
+    def due_rooms(self, bindings: Sequence[HostedRoomBinding]) -> list[HostedRoomBinding]:
+        """The rooms a worker pass has to visit, from one read of the store: every room but the unchanged idle
+        ones. Slots are few, so rooms with a turn waiting to start alternate with the others: quiet rooms do not
+        hold up a message, and turns that keep retrying an offline gateway do not hold up another room."""
+        rows = driver.room_change_rows(self.store, placement=self.placement)
+        blocked, now = set(self.runtime.status()["blocked_rooms"]), time.monotonic()
+        waiting, others = [], []
+        for binding in bindings:
+            row = rows.get(binding.room_id)
+            at_rest_as, expires_at = self._idle_rooms.get(binding.room_id, (None, 0.0))
+            if row is not None and any(task[1] == "queued" for task in row.tasks):
+                waiting.append(binding)
+            elif binding.room_id in blocked or (row, binding) != at_rest_as or now >= expires_at:
+                others.append(binding)
+        # The two kinds lead in turn, pass by pass, each with a rotation of its own that moves when it leads: with
+        # a single free slot every room still gets it within two passes per room of its kind.
+        kinds = [sorted(kind, key=lambda binding: binding.room_id) for kind in (waiting, others)]
+        lead = self._due_lead if kinds[self._due_lead] else 1 - self._due_lead
+        self._due_lead = 1 - lead
+        self._due_turns[lead] += 1
+        for i, kind in enumerate(kinds):
+            at = self._due_turns[i] % max(1, len(kind))
+            kinds[i] = kind[at:] + kind[:at]
+        return [binding for pair in zip_longest(kinds[lead], kinds[1 - lead]) for binding in pair if binding is not None]
+
+    def _room_signal(self, binding: HostedRoomBinding) -> _RoomSignal:
+        return driver.room_change_rows(
+            self.store, placement=self.placement, room_id=binding.room_id).get(binding.room_id), binding
+
     def prepare_room(self, binding: HostedRoomBinding) -> None:
         with self._policy_lock:
-            room = self._room(binding.room_id)
+            signal, now = self._room_signal(binding), time.monotonic()
+            self._idle_rooms.pop(binding.room_id, None)
+            decided = self._prepare_changed_room(binding, self._room(binding.room_id))
+            # Only a pass that found nothing to do is remembered, and only if the room still reads as it did
+            # before the pass: a write that landed meanwhile, the pass's own included, gets the next pass.
+            # An unresolved attempt needs the worker even in a room with nothing to plan.
+            if (decided == "idle" and signal[0] is not None
+                    and all(task[1] == "deferred" for task in signal[0].tasks)
+                    and self._room_signal(binding) == signal):
+                self._idle_rooms[binding.room_id] = signal, now + _IDLE_ROOM_RECHECK_SECONDS
+
+    def _prepare_changed_room(
+            self, binding: HostedRoomBinding, room: Mapping[str, Any]) -> discussion.DecisionStatus | None:
+        """Publish finished turns and admit the next one; the planner's decision, or None when it did not run."""
+        with self._policy_lock:
             snapshot = self._policy_snapshot(room)  # sync() side effect feeds the publish below
             try:
                 changed = self._publish_terminal_tasks(room)
             except EventCursorConflictError:
                 # Rebuild publication next poll; the settled task is never readmitted.
-                return
+                return None
             if changed:
                 room = self._room(binding.room_id)
                 snapshot = self._policy_snapshot(room)
@@ -783,7 +858,7 @@ class HostedRoomService:
             driver.prune_published_terminal_tasks(
                 self.store, placement=self.placement, room_id=binding.room_id, clock=self.runtime.clock)
             if next(iter(self._list_tasks(binding.room_id, _LIVE_STATUSES)), None) is not None:
-                return
+                return None
             # The snapshot holds one active discussion; its latest user message opened it.
             source_seq = max(
                 (int(event["seq"]) for event in snapshot.events if event.get("kind") == "message.user"), default=None)
@@ -822,6 +897,7 @@ class HostedRoomService:
                 self._append_room_status(room, decision)
             elif decision.status == "route":
                 self._start_router(binding, room, snapshot, decision)
+            return decision.status
 
     def profile_homes(self) -> Mapping[str, Path]:
         """Profile name -> home, for the router's member roles (``profile.yaml`` descriptions)."""
@@ -924,7 +1000,8 @@ class HostedRoomService:
     def publish_terminal(self, binding: HostedRoomBinding, task: Mapping[str, Any]) -> None:
         # A deferred peer still owns this generation; Retry resumes its existing run.
         if task["status"] != "deferred" or not self._member_is_peer(binding.room_id, task_member_id(task)):
-            forget_task_progress(binding.room_id, task["identity"].task_id, int(task["execution_generation"]))
+            forget_task_progress(binding.room_id, task["identity"].task_id, int(task["execution_generation"]),
+                                 owner=self.progress_owner)
         self._prepare_tracked(binding)
         self.runtime.wakeup()
 
@@ -941,6 +1018,53 @@ class HostedRoomService:
             authority_gateway_id=hosted_rooms.local_authority_gateway_id())
         self.runtime.wakeup()
         return room
+
+    def replace_members(self, *, room_id: str, event_id: str, expected_revision: int, members: Any,
+                        eligible_profiles=None, refused_profiles=None) -> dict[str, Any]:
+        from gateway.session_hosted_members import refuse_unseatable
+        from session_rules.hosted_rooms import _event_id
+        room_id = hosted_rooms._room_id(room_id)
+        event_id = f"members:{_event_id(event_id)}"
+        # Check the wrapped id too: the membership operation owns its event namespace.
+        _event_id(event_id)
+        expected_revision = hosted_rooms._non_negative(expected_revision, "expected_revision")
+        with self._policy_lock:
+            room = self._room(room_id)
+            gateway_id, epoch = _authority(room)
+            if gateway_id != hosted_rooms.local_authority_gateway_id():
+                raise AuthorityConflictError("This Group Chat is managed by another gateway.")
+            previous_edit = self.store.hosted_rooms.event_by_id(
+                placement=self.placement, room_id=room_id, event_id=event_id)
+            recorded_members = (previous_edit["payload"]["members"]
+                                if previous_edit is not None and previous_edit["kind"] == "room.members_changed" else [])
+            known_local_profiles = {member["profile"] for member in (*room["members"], *recorded_members)
+                                    if (member.get("target") or {}).get("kind") != "peer"}
+            # The authenticated caller's roster applies to new seats. Existing seats can be kept
+            # when their profile is offline. An exact replay can also name a since-retired Bot.
+            eligible = set(self.local_profiles() if eligible_profiles is None else eligible_profiles)
+            normalized = discussion.validate_roster(members, local_profiles=eligible | known_local_profiles)
+            roster = [{"member_id": m.member_id, "profile": m.profile, "handle": m.handle, "target": dict(m.target or {}),
+                       **({"display_name": m.display_name} if m.display_name else {})} for m in normalized]
+            ready = False
+            if previous_edit is None:
+                old_ids = {member["member_id"] for member in room["members"]}
+                additions = [seat for m, seat in zip(normalized, roster)
+                             if (m.target or {}).get("kind") == "local" and m.member_id not in old_ids]
+                refuse_unseatable(additions, refused_profiles or {})
+                if any(member["profile"] not in eligible for member in additions):
+                    raise discussion.DiscussionValidationError("A new Bot must be eligible on this gateway.")
+                ready = not self._policy_snapshot(room).events and self._room_outcomes_published(room_id)
+            return self.store.hosted_rooms.replace_members(
+                placement=self.placement, room_id=room_id, event_id=event_id, members=roster,
+                expected_revision=expected_revision, expected_latest_seq=int(room["latest_seq"]),
+                authority_gateway_id=gateway_id, authority_epoch=epoch, ready=ready)
+
+    def _room_outcomes_published(self, room_id: str) -> bool:
+        # A terminal task's reply may still be waiting to publish. Treat that interval as busy.
+        tasks = driver.list_tasks(self.store, placement=self.placement, room_id=room_id)
+        return all(task["status"] in {"settled", "failed", "cancelled"} and self.policy_checkpoint.publication_exists(
+            room_id=room_id, task_id=task["identity"].task_id, status=task["status"],
+            execution_generation=task["execution_generation"]) for task in tasks)
 
     def send(self, *, room_id: str, event_id: str, payload: Any) -> dict[str, Any]:
         from gateway.session_hosted_attachments import append_user_event
@@ -1025,6 +1149,8 @@ class HostedRoomService:
         # turn its gateway has not confirmed stopped holds it until confirmed or Discarded.
         if require_acknowledged and (pending or unconfirmed):
             raise self._stop_pending_refusal(room_id, unconfirmed) or RoomStopPendingError(
+                f"{task_member_id(unconfirmed[0])}'s turn is still stopping; press Stop again, "
+                "then delete." if unconfirmed else
                 "Group chat work is still stopping; retry deletion after Stop completes.")
         self.runtime.wakeup()
         return len(tasks) - len(unconfirmed)
@@ -1233,9 +1359,11 @@ class HostedRoomService:
             # peer confirms the same attempt is running. Project that observation as live work.
             recovered_active = (task["status"] == "indeterminate"
                 and self._member_is_peer(room_id, task_member_id(task))
-                and task_is_active(room_id, task["identity"].task_id, int(task["execution_generation"])))
+                and task_is_active(room_id, task["identity"].task_id, int(task["execution_generation"]),
+                                   owner=self.progress_owner))
             if task["status"] in _LIVE_STATUSES or recovered_active:
-                member_activity.append(_member_activity({**task, "status": "running"} if recovered_active else task))
+                member_activity.append(_member_activity(
+                    {**task, "status": "running"} if recovered_active else task, self.progress_owner))
         return {
             "running": runtime["running"], "working": bool(member_activity),
             "blocked": room_id in runtime["blocked_rooms"]
