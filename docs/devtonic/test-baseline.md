@@ -84,6 +84,19 @@ is uploaded as the `baseline-linux` artifact. `--markdown` appends to the target
 file, so it is safe to use with `$GITHUB_STEP_SUMMARY`. A failure in any default
 target fails the required `test` check.
 
+If every target errors during setup, compare the `reasons` in `baseline-linux`
+before triaging individual tests. In [run 52077493459](https://github.com/devtonic0/devtonic-agent/actions/runs/52077493459),
+the sync in #14 moved `hermes_state_holders` to `persistence.sqlite._state.holders`.
+Both the autouse home-I/O guard and its regression test need to use that module.
+Run `scripts/run_tests.sh tests/devtonic/test_state_db_holder_scan.py tests/hermes_cli/test_real_home_tripwire.py`
+to check that a holder scan completes and subsequent metadata and file reads
+under a protected home are still refused.
+
+On pull requests the job also lints changed Python files and runs changed
+Python files under `tests/` through `scripts/run_tests.sh`. The checkout needs
+two commits of depth so Git can compare the test merge with its first parent
+(the tested base). A failed diff must fail the step, not report an empty list.
+
 ## Opt-in targets
 
 | Target | How to run | macOS result |

@@ -11,6 +11,8 @@ import sqlite3
 import sys
 import threading
 
+from persistence.sqlite._state import holders
+
 
 def _pm_generation_dirs(prefixes) -> set[Path]:
     """The PM generation dir (``<installs>/<key>/{environments,test-environment}/<gen>``) around
@@ -237,9 +239,7 @@ class HomeIOGuard:
         holds files under the real home that touches them read-only, the same descriptor
         inspection the ``/proc/<pid>/fd`` exemption in ``check()`` allows; refusing it turned
         every scan into "open-file scan failed" and every held-store gate into a refusal."""
-        import hermes_state_holders
-
-        original = hermes_state_holders.foreign_state_db_holders
+        original = holders.foreign_state_db_holders
         checking = self.checking
 
         @wraps(original)
@@ -251,4 +251,4 @@ class HomeIOGuard:
             finally:
                 checking.active = previous
 
-        monkeypatch.setattr(hermes_state_holders, "foreign_state_db_holders", descriptor_scan)
+        monkeypatch.setattr(holders, "foreign_state_db_holders", descriptor_scan)
