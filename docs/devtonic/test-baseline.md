@@ -72,11 +72,11 @@ skip on macOS run on Linux). The whole Devtonic CI job takes about 3 minutes.
 
 ## In CI
 
-The Devtonic CI `test` job runs the default set on every PR and on pushes to
+The Devtonic CI `baseline` job runs the default set on every PR and on pushes to
 `main`:
 
 ```bash
-uv run python scripts/devtonic/baseline.py --json baseline-linux.json --markdown "$GITHUB_STEP_SUMMARY"
+uv run --frozen python scripts/devtonic/baseline.py --json baseline-linux.json --markdown "$GITHUB_STEP_SUMMARY"
 ```
 
 The host line and results table show up on the run's summary page, and the JSON
@@ -92,10 +92,17 @@ Run `scripts/run_tests.sh tests/devtonic/test_state_db_holder_scan.py tests/herm
 to check that a holder scan completes and subsequent metadata and file reads
 under a protected home are still refused.
 
-On pull requests the job also lints changed Python files and runs changed
-Python files under `tests/` through `scripts/run_tests.sh`. The checkout needs
-two commits of depth so Git can compare the test merge with its first parent
-(the tested base). A failed diff must fail the step, not report an empty list.
+On pull requests `baseline` lints changed Python files with the Ruff version
+in the frozen dev group, not the latest `uvx` download. `plan` compares the
+test merge with its first parent (the tested base). `changed` sends **every**
+added, copied, modified or renamed Python file under `tests/` to
+`scripts/run_tests.sh` with file retries disabled, including during upstream
+imports. `scripts/devtonic/changed_tests.py` groups Docker, upgrade and other
+end-to-end paths separately; the runner partitions each group by its committed
+weights. Updater jobs fetch history and release tags. No changed test paths
+means a verified empty job, never an unqualified full-suite invocation.
+The protected `test` check requires the baseline and, on PRs, successful planning
+and all slices. A failed diff, cancellation or missing PR job cannot count as a pass.
 
 ## Opt-in targets
 
