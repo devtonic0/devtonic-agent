@@ -94,13 +94,20 @@ under a protected home are still refused.
 
 On pull requests `baseline` lints changed Python files with the Ruff version
 in the frozen dev group, not the latest `uvx` download. `plan` compares the
-test merge with its first parent (the tested base). `changed` sends **every**
-added, copied, modified or renamed Python file under `tests/` to
-`scripts/run_tests.sh` with file retries disabled, including during upstream
-imports. `scripts/devtonic/changed_tests.py` groups Docker, upgrade and other
-end-to-end paths separately; the runner partitions each group by its committed
-weights. Updater jobs fetch history and release tags. No changed test paths
-means a verified empty job, never an unqualified full-suite invocation.
+test merge with its first parent (the tested base). `changed` accounts for every
+added, copied, modified or renamed Python file under `tests/`. Test modules go to
+`scripts/run_tests.sh` with file retries disabled. Other files are parsed, not
+imported as tests: helpers can read stdin or start long-running processes. A
+nonstandard filename with a `test`-prefixed function or a test class (including
+`unittest.TestCase` subclasses without a `Test` prefix) still runs. A syntax
+error fails the job, and Ruff checks the entire diff independently.
+`scripts/devtonic/changed_tests.py` groups Docker, upgrade and other end-to-end
+paths separately; the runner partitions each group by its committed weights.
+Only the platform E2E lane needs real messaging SDKs. Updater jobs require
+working bubblewrap PID isolation at preflight and in each worker. Commands
+cannot fall back to running outside the sandbox. The jobs fetch the pinned
+upstream release tag missing from the fork, checking its commit and ancestry.
+No runnable tests means no unqualified full-suite invocation.
 The protected `test` check requires the baseline and, on PRs, successful planning
 and all slices. A failed diff, cancellation or missing PR job cannot count as a pass.
 

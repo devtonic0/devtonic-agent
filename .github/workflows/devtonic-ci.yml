@@ -53,7 +53,8 @@ jobs:
 
   changed:
     needs: plan
-    runs-on: ubuntu-24.04
+    # 26.04 ships the bubblewrap AppArmor profile. Keep the host's user namespace policy intact.
+    runs-on: ${{ matrix.lane == 'upgrade' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -63,18 +64,32 @@ jobs:
         with:
           fetch-depth: ${{ matrix.lane != 'upgrade' && 2 || 0 }}
           persist-credentials: false
+      - name: Include the upstream release missing from the fork's tag history
+        if: matrix.lane == 'upgrade'
+        run: |
+          git fetch --no-tags --no-recurse-submodules https://github.com/NousResearch/hermes-agent.git refs/tags/v1.1.1:refs/tags/v1.1.1
+          test "$(git rev-parse 'refs/tags/v1.1.1^{commit}')" = 4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
+          git merge-base --is-ancestor refs/tags/v1.1.1 HEAD
       - name: Prepare locked test Python, Node and pnpm outside the checkout
         if: matrix.lane != 'empty'
         uses: ./.github/actions/setup-pm
         with:
           toolchain: all
           test-environment: 'true'
-          extras: '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain", "messaging"]'
+          # Match upstream: unit tests use gateway doubles; platform E2E exercises real SDKs.
+          extras: >-
+            ${{ matrix.lane == 'e2e' &&
+            '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "parallel-web", "messaging"]' ||
+            '["all", "anthropic", "bedrock", "mistral", "fal", "modal", "daytona", "vercel", "parallel-web", "keychain"]' }}
       - name: Install native test utilities
         if: matrix.lane != 'empty'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ripgrep tmux bubblewrap
+      - name: Require PID isolation before starting real upgrade processes
+        if: matrix.lane == 'upgrade'
+        run: |
+          "$HERMES_PYTHON" -B -c 'from tests.e2e.core.upgrade._helpers import BWRAP_OK; raise SystemExit(0 if BWRAP_OK else "Upgrade tests require a runner with working bubblewrap PID namespaces")'
       - name: Build the terminal UI for end-to-end tests
         if: matrix.lane == 'e2e'
         run: |
@@ -86,7 +101,7 @@ jobs:
           SLICE: ${{ matrix.slice }}
           HERMES_TEST_WORKERS: ${{ matrix.lane == 'unit' && '4' || matrix.lane == 'docker' && '1' || '2' }}
           HERMES_TEST_FILE_TIMEOUT: ${{ matrix.lane == 'unit' && '600' || '3000' }}
-        run: python3 -I scripts/devtonic/changed_tests.py --run "$LANE" "$SLICE"
+        run: '"${HERMES_PYTHON:-python3}" -I scripts/devtonic/changed_tests.py --run "$LANE" "$SLICE"'
 
   # Keep the protected check stable and fail closed on missing or cancelled jobs.
   test:
