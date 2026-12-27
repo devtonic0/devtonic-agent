@@ -18,6 +18,7 @@ permissions: {}
 
 jobs:
   relay:
+    if: github.repository == 'NousResearch/hermes-agent'
     name: Relay to the trusted-tier gate
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 2

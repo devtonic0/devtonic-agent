@@ -25,9 +25,9 @@ installation. Keep both editable checkouts in place.
 If a host installer uses pip for the adapter, first install the locked runtime
 with `uv sync --frozen --python 3.14 --no-install-project`, then use
 `python -m pip --python .venv install --no-deps -e .` from a Python with pip.
-Plain `pip install -e .` cannot apply this fork's locked Pillow override for
-`browser-harness`. The repository's build guard rejects ordinary wheels and
-sdists; an editable install is not a standalone distribution.
+Use the frozen environment rather than plain `pip install -e .` to honor the
+fork's lock and dependency overrides. The repository's build guard rejects
+ordinary wheels and sdists; an editable install is not a standalone distribution.
 
 ## Python API
 

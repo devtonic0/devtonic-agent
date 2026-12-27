@@ -32,6 +32,7 @@ concurrency:
 
 jobs:
   canaries:
+    if: github.repository == 'NousResearch/hermes-agent'
     name: Canaries
     permissions:
       actions: read
